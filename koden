@@ -1,0 +1,263 @@
+import tkinter as tk
+from tkinter import ttk, messagebox, simpledialog, filedialog
+import json
+from datetime import datetime
+from pathlib import Path
+
+#filen där datan sparas automatiskt när man stänger appen 
+DATA_FILE = Path("sample_data.json")
+
+# DOMAIN MODELLER
+
+class Product:
+    def __init__(self, name: str, category: str, quantity: int):
+        self.name = name
+        self.category = category
+        self.quantity = int(quantity)
+
+    def increase(self, qty: int):
+        self.quantity += int(qty)
+
+    def decrease(self, qty: int):
+        if int(qty) > self.quantity:
+            raise ValueError("Not enough stock")
+        self.quantity -= int(qty)
+
+    def to_dict(self):
+        return {"name": self.name, "category": self.category, "quantity": self.quantity}
+
+    def from_dict(d):
+        return Product(d["name"], d.get("category",""), d.get("quantity",0))
+
+
+class Inventory:
+    def __init__(self):
+        self.products = []
+
+    def add_product(self, product: Product):
+        if self.find(product.name):
+            raise ValueError("Product already exists")
+        self.products.append(product)
+
+    def find(self, name: str):
+        for p in self.products:
+            if p.name.lower() == name.lower():
+                return p
+        return None
+
+    def remove_product(self, name: str):
+        p = self.find(name)
+        if not p:
+            raise ValueError("Product not found")
+        self.products.remove(p)
+
+    def update_quantity(self, name: str, delta: int, log_func=None):
+        p = self.find(name)
+        if not p:
+            raise ValueError("Product not found")
+
+        if p.quantity + delta < 0:
+            raise ValueError("Resulting quantity negative")
+
+        if delta >= 0:
+            p.increase(delta)
+        else:
+            p.decrease(-delta)
+
+        if log_func:
+            log_func(f"{datetime.now().isoformat(timespec='seconds')}: {delta:+d} {name} -> {p.quantity}")
+
+    def save(self, filepath=DATA_FILE):
+        data = [p.to_dict() for p in self.products]
+        with open(filepath, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+
+    def load(self, filepath=DATA_FILE):
+        if not filepath.exists():
+            return
+        with open(filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        self.products = [Product.from_dict(d) for d in data]
+
+
+# GUI
+
+
+class InventoryApp(tk.Tk):
+    def __init__(self, inventory: Inventory):
+        super().__init__()
+        self.title("ProductFlow")
+        self.geometry("800x500")
+        self.configure(bg="#f2f2f2")
+
+        style = ttk.Style()
+        style.configure("Treeview", rowheight=28, font=("Segoe UI", 11))
+        style.configure("Treeview.Heading", font=("Segoe UI", 12, "bold"))
+
+        self.inventory = inventory
+        self.log_lines = []
+
+        self.create_widgets()
+        self.refresh_list()
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    # UI SETUP
+    def create_widgets(self):
+        container = ttk.Frame(self, padding=10)
+        container.pack(fill="both", expand=True)
+
+        # Input panel
+        form = ttk.LabelFrame(container, text="Lägg till produkt", padding=10)
+        form.pack(fill="x")
+
+        ttk.Label(form, text="Namn:").grid(row=0, column=0, sticky="w")
+        self.name_var = tk.StringVar()
+        ttk.Entry(form, textvariable=self.name_var, width=30).grid(row=0, column=1, padx=5)
+
+        ttk.Label(form, text="Kategori:").grid(row=0, column=2, sticky="w")
+        self.cat_var = tk.StringVar()
+        ttk.Entry(form, textvariable=self.cat_var, width=20).grid(row=0, column=3, padx=5)
+
+        ttk.Label(form, text="Antal:").grid(row=0, column=4, sticky="w")
+        self.qty_var = tk.IntVar(value=1)
+        ttk.Entry(form, textvariable=self.qty_var, width=7).grid(row=0, column=5, padx=5)
+
+        ttk.Button(form, text="Lägg till", command=self.add_product_ui).grid(row=0, column=6, padx=10)
+
+        # Product list
+        mid = ttk.Frame(container)
+        mid.pack(fill="both", expand=True, pady=10)
+
+        columns = ("name", "category", "quantity")
+        self.tree = ttk.Treeview(mid, columns=columns, show="headings", selectmode="browse")
+
+        self.tree.heading("name", text="Namn")
+        self.tree.heading("category", text="Kategori")
+        self.tree.heading("quantity", text="Antal")
+
+        self.tree.column("name", width=200)
+        self.tree.column("category", width=150)
+        self.tree.column("quantity", width=100)
+
+        self.tree.pack(side="left", fill="both", expand=True)
+
+        scrollbar = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscroll=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+
+        # Buttons
+        bottom = ttk.Frame(container)
+        bottom.pack(fill="x")
+
+        ttk.Button(bottom, text="Öka antal", command=lambda: self.change_quantity_ui(+1)).pack(side="left", padx=5)
+        ttk.Button(bottom, text="Minska antal", command=lambda: self.change_quantity_ui(-1)).pack(side="left", padx=5)
+        ttk.Button(bottom, text="Ta bort produkt", command=self.remove_selected).pack(side="left", padx=5)
+
+        ttk.Button(bottom, text="Spara som...", command=self.save_as).pack(side="right", padx=5)
+        ttk.Button(bottom, text="Ladda...", command=self.load_from).pack(side="right", padx=5)
+
+        # Log 
+        log_frame = ttk.LabelFrame(container, text="Logg", padding=8)
+        log_frame.pack(fill="x", pady=10)
+        self.log_text = tk.Text(log_frame, height=6, state="disabled")
+        self.log_text.pack(fill="x")
+
+    # LOGGING
+    def add_log(self, msg: str):
+        self.log_text.config(state="normal")
+        self.log_text.insert("end", msg + "\n")
+        self.log_text.see("end")
+        self.log_text.config(state="disabled")
+
+    # CORE UI FUNCTIONS
+    def add_product_ui(self):
+        try:
+            name = self.name_var.get().strip()
+            cat = self.cat_var.get().strip()
+            qty = int(self.qty_var.get())
+
+            if not name:
+                messagebox.showwarning("Fel", "Produkt måste ha ett namn")
+                return
+
+            p = Product(name, cat, qty)
+            self.inventory.add_product(p)
+            self.add_log(f"[INFO] + Lagt till {name} ({qty})")
+            self.refresh_list()
+
+        except Exception as e:
+            messagebox.showerror("Fel", str(e))
+
+    def refresh_list(self):
+        # Clear old rows
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+
+        for p in sorted(self.inventory.products, key=lambda x: x.name.lower()):
+
+            # FÄRGKODNING
+            if p.quantity <= 10:
+                tag = "red"
+            elif p.quantity <= 50:
+                tag = "yellow"
+            else:
+                tag = "green"
+
+            self.tree.insert("", "end", values=(p.name, p.category, p.quantity), tags=(tag,))
+
+        # Apply styles
+        self.tree.tag_configure("red", background="#ffb3b3")      # ljusröd
+        self.tree.tag_configure("yellow", background="#fff0b3")   # ljusgul
+        self.tree.tag_configure("green", background="#ccffcc")    # ljusgrön
+
+    def change_quantity_ui(self, sign):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Info", "Välj en produkt")
+            return
+
+        name = self.tree.item(sel[0])["values"][0]
+        amt = simpledialog.askinteger("Ändra antal", "Ange antal:", minvalue=1)
+
+        if amt:
+            try:
+                self.inventory.update_quantity(name, amt * sign, log_func=self.add_log)
+                self.refresh_list()
+            except Exception as e:
+                messagebox.showerror("Fel", str(e))
+
+    def remove_selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+
+        name = self.tree.item(sel[0])["values"][0]
+        if messagebox.askyesno("Bekräfta", f"Ta bort '{name}'?"):
+            self.inventory.remove_product(name)
+            self.add_log(f"[INFO] - Tog bort {name}")
+            self.refresh_list()
+
+    # SAVE & LOAD
+    def on_close(self):
+        self.inventory.save()
+        self.destroy()
+
+    def save_as(self):
+        path = filedialog.asksaveasfilename(defaultextension=".json")
+        if path:
+            self.inventory.save(Path(path))
+            messagebox.showinfo("OK", "Sparad!")
+
+    def load_from(self):
+        path = filedialog.askopenfilename()
+        if path:
+            self.inventory.load(Path(path))
+            self.refresh_list()
+            messagebox.showinfo("OK", "Data inläst!")
+
+
+if __name__ == "__main__":
+    inv = Inventory()
+    inv.load()
+    app = InventoryApp(inv)
+    app.mainloop()
